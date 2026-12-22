@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 APP_NAME="VolumeGuard"
 BUNDLE_ID="com.hainabaichuan.volumeguard"
-VERSION="1.3.0"
+VERSION="1.3.1"
 APP="build/${APP_NAME}.app"
 ZIP="build/${APP_NAME}-${VERSION}.zip"
 

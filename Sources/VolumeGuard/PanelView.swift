@@ -791,7 +791,7 @@ struct PanelView: View {
             .buttonStyle(.link)
             .font(.system(size: 11))
 
-            Text("v1.3.0")
+            Text("v1.3.1")
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
 

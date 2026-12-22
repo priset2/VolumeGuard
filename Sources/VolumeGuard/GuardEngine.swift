@@ -425,8 +425,8 @@ final class GuardEngine: ObservableObject {
            let updated = monitor.makeOutputDevice(newDefaultID) {
             if updated != current {
                 current = updated
-                monitor.bindVolumeListeners(deviceID: updated.audioID, elements: updated.volumeElements)
-                monitor.bindFormatListeners(deviceID: updated.audioID)
+                reconfigure(reason: .policyChanged, alertIfHigh: false)
+                return
             }
             publish()
             return
@@ -444,8 +444,7 @@ final class GuardEngine: ObservableObject {
            newDevice.uid == current.uid, newDevice.audioID == current.audioID {
             if newDevice != current {
                 self.current = newDevice
-                monitor.bindVolumeListeners(deviceID: newDevice.audioID, elements: newDevice.volumeElements)
-                monitor.bindFormatListeners(deviceID: newDevice.audioID)
+                reconfigure(reason: .policyChanged, alertIfHigh: false)
             }
             return
         }
@@ -453,7 +452,21 @@ final class GuardEngine: ObservableObject {
         // 设备变化：先安全收尾旧设备（把实际音量还原成正常路径音量），再切换。
         cancelRearm()
         dismissPending(notify: true)
-        teardownHardware(restoreVolume: true)
+        // 切到 HFP 语音模式时不要再向系统写回音量（此时属性不可写，且会影响通话音频）。
+        let voiceTransition = current.map {
+            $0.isBluetooth && monitor.isBluetoothVoiceMode(deviceID: $0.audioID)
+        } ?? false
+        if voiceTransition {
+            stopActiveWatchdog()
+            stopProbe()
+            stopFallbackPoll()
+            limiter?.stop()
+            limiter = nil
+            probe = nil
+            safetyMuted = false
+        } else {
+            teardownHardware(restoreVolume: true)
+        }
         sessionAuthorized = false
         authorizedHighWater = false
         limiter = nil
@@ -486,13 +499,19 @@ final class GuardEngine: ObservableObject {
             return
         }
 
-        guard isDeviceProtected(device), device.hasVolumeControl else {
+        guard isInProtectionScope(device) else {
             mode = .idle
-            modeDetail = device.hasVolumeControl
-                ? "当前设备不在保护范围内。"
-                : "当前设备没有可调音量，无法纳入保护。"
+            modeDetail = "当前设备不在保护范围内。"
             syncCurrentVolume(device)
             publish()
+            return
+        }
+        if device.isBluetooth && monitor.isBluetoothVoiceMode(deviceID: device.audioID) {
+            enterVolumeUnavailable(device: device)
+            return
+        }
+        guard device.hasVolumeControl else {
+            enterVolumeUnavailable(device: device)
             return
         }
 
@@ -506,13 +525,27 @@ final class GuardEngine: ObservableObject {
         cancelFormatChange()
         cancelDecreaseVerify()
         dismissPending(notify: true)
-        teardownHardware(restoreVolume: true)
+        // 切到 HFP 语音模式时不要再向系统写回音量（此时属性不可写，且会影响通话音频）。
+        let voiceTransition = current.map {
+            $0.isBluetooth && monitor.isBluetoothVoiceMode(deviceID: $0.audioID)
+        } ?? false
+        if voiceTransition {
+            stopActiveWatchdog()
+            stopProbe()
+            stopFallbackPoll()
+            limiter?.stop()
+            limiter = nil
+            probe = nil
+            safetyMuted = false
+        } else {
+            teardownHardware(restoreVolume: true)
+        }
         sessionAuthorized = false
         authorizedHighWater = false
         limiter = nil
         probe = nil
 
-        guard let device = current else {
+        guard let existing = current else {
             mode = settings.protectionEnabled ? .idle : .disabled
             modeDetail = settings.protectionEnabled ? "没有可用的输出设备。" : "保护已关闭。"
             actualVolume = nil
@@ -521,6 +554,15 @@ final class GuardEngine: ObservableObject {
             return
         }
 
+        // 采样率/格式变化后重新读取设备能力，避免沿用 A2DP 时期缓存的音量元素。
+        var device = existing
+        if let fresh = monitor.makeOutputDevice(existing.audioID) {
+            device = fresh
+            current = fresh
+            if let idx = devices.firstIndex(where: { $0.audioID == fresh.audioID }) {
+                devices[idx] = fresh
+            }
+        }
         monitor.bindVolumeListeners(deviceID: device.audioID, elements: device.volumeElements)
         monitor.bindFormatListeners(deviceID: device.audioID)
 
@@ -532,13 +574,21 @@ final class GuardEngine: ObservableObject {
             return
         }
 
-        guard isDeviceProtected(device), device.hasVolumeControl else {
+        guard isInProtectionScope(device) else {
             mode = .idle
-            modeDetail = device.hasVolumeControl
-                ? "当前设备不在保护范围内。"
-                : "当前设备没有可调音量，无法纳入保护。"
+            modeDetail = "当前设备不在保护范围内。"
             syncCurrentVolume(device)
             publish()
+            return
+        }
+        if device.isBluetooth && monitor.isBluetoothVoiceMode(deviceID: device.audioID) {
+            enterVolumeUnavailable(device: device)
+            return
+        }
+        let liveElements = monitor.liveVolumeElements(deviceID: device.audioID, channelCount: device.outputChannels)
+        guard device.hasVolumeControl, !liveElements.isEmpty,
+              monitor.readVolume(deviceID: device.audioID, elements: liveElements) != nil else {
+            enterVolumeUnavailable(device: device)
             return
         }
 
@@ -554,9 +604,9 @@ final class GuardEngine: ObservableObject {
         systemVolume = h
     }
 
-    private func isDeviceProtected(_ device: OutputDevice) -> Bool {
+    private func isInProtectionScope(_ device: OutputDevice) -> Bool {
         guard settings.protectionEnabled else { return false }
-        guard device.isSelectable, device.hasVolumeControl, device.outputChannels > 0 else { return false }
+        guard device.isSelectable, device.outputChannels > 0 else { return false }
         switch settings.scope {
         case .bluetooth:
             return device.isBluetooth
@@ -567,10 +617,44 @@ final class GuardEngine: ObservableObject {
         }
     }
 
+    private func isDeviceProtected(_ device: OutputDevice) -> Bool {
+        guard isInProtectionScope(device) else { return false }
+        return device.hasVolumeControl
+    }
+
+    /// 蓝牙耳机切到 HFP（微信语音输入、通话）时，系统音量属性可能暂时不可读/不可写；
+    /// 此时安静地挂起保护，不弹出“音量骤升”误报，也不反复写音量干扰麦克风。
+    private func enterVolumeUnavailable(device: OutputDevice) {
+        cancelRearm()
+        cancelDecreaseVerify()
+        dismissPending(notify: true)
+        stopActiveWatchdog()
+        stopProbe()
+        stopFallbackPoll()
+        limiter?.stop()
+        limiter = nil
+        probe = nil
+        safetyMuted = false
+
+        mode = .idle
+        if device.isBluetooth && monitor.isBluetoothVoiceMode(deviceID: device.audioID) {
+            modeDetail = "检测到蓝牙耳机正在用于语音输入/通话（HFP 模式），系统音量暂不可控，保护已临时挂起；语音结束后会自动恢复。"
+        } else {
+            modeDetail = "当前输出设备的系统音量暂不可读取或控制，保护已临时挂起；设备恢复后会自动重建。"
+        }
+        actualVolume = nil
+        systemVolume = nil
+        AppLog.info("protection suspended: \(modeDetail)")
+        publish()
+    }
+
     // MARK: - Starting guard variants
 
     private func configureGuard(for device: OutputDevice, reason: InterceptReason, alertIfHigh: Bool) {
-        let hOld = monitor.readVolume(deviceID: device.audioID, elements: device.volumeElements) ?? 1.0
+        guard let hOld = monitor.readVolume(deviceID: device.audioID, elements: device.volumeElements) else {
+            enterVolumeUnavailable(device: device)
+            return
+        }
         let alertReason: InterceptReason? = alertIfHigh ? reason : nil
         guard preOutputEnabled else {
             startFallback(device: device, hOld: hOld, alertReason: alertReason, pendingProbe: false)
@@ -595,7 +679,6 @@ final class GuardEngine: ObservableObject {
         let cap = self.cap
         var h = monitor.readVolume(deviceID: device.audioID, elements: device.volumeElements) ?? hOld
         var requestedHigh: Float?
-        var restoreFailed = false
 
         if h > cap + 0.02 {
             requestedHigh = h
@@ -604,9 +687,10 @@ final class GuardEngine: ObservableObject {
                 h = cap
                 desiredActual = cap
             } else {
-                restoreFailed = true
-                lastHardwareH = h
-                desiredActual = h
+                // 音量不可写（典型场景：微信语音输入把蓝牙耳机切到 HFP）。
+                // 此时读数可能是瞬时异常值，不能算“拦截成功”，也不应误报骤升。
+                enterVolumeUnavailable(device: device)
+                return
             }
         } else {
             lastHardwareH = h
@@ -628,9 +712,9 @@ final class GuardEngine: ObservableObject {
             let event = makeEvent(
                 device: device,
                 requestedH: requestedHigh,
-                restoredH: restoreFailed ? h : cap,
+                restoredH: cap,
                 reason: alertReason,
-                restoreFailed: restoreFailed,
+                restoreFailed: false,
                 actualAfter: desiredActual,
                 preOutputActive: false
             )
@@ -698,20 +782,22 @@ final class GuardEngine: ObservableObject {
             let clamped = min(max(h, 0), cap)
             desiredActual = clamped
             let pinOK = writeRawHardware(ceiling)
-            if pinOK {
-                lastHardwareH = ceiling
-                systemVolume = ceiling
-            } else {
-                lastHardwareH = h
-                systemVolume = h
+            guard pinOK else {
+                // 无法把硬件音量钉在护栏值时（语音输入/通话切换瞬间），事前限幅不成立。
+                // 不静音、不误报，挂起保护等待格式恢复。
+                l.stop()
+                limiter = nil
+                enterVolumeUnavailable(device: device)
+                return
             }
-            let gain = (pinOK && ceiling > 0) ? clamped / ceiling : 0
+            lastHardwareH = ceiling
+            systemVolume = ceiling
+            let gain = ceiling > 0 ? clamped / ceiling : 0
             l.setGain(gain)
 
             actualVolume = clamped
             mode = .preOutput
-            let pinNote = pinOK ? "" : "（注意：无法固定系统音量，请手动检查）"
-            modeDetail = "音频在进入「\(device.name)」前已加软件限幅。系统音量显示固定在 \(Fmt.percent(ceiling))%，请用本面板或系统音量键调节实际音量（0–\(Fmt.percent(cap))%）。\(pinNote)"
+            modeDetail = "音频在进入「\(device.name)」前已加软件限幅。系统音量显示固定在 \(Fmt.percent(ceiling))%，请用本面板或系统音量键调节实际音量（0–\(Fmt.percent(cap))%）。"
             startActiveWatchdog()
 
             if let requestedHigh, let alertReason, pending == nil {
@@ -734,8 +820,9 @@ final class GuardEngine: ObservableObject {
             AppLog.info("active limiter failed: \(error.localizedDescription)")
             startFallback(device: device, hOld: h, alertReason: alertReason, pendingProbe: false)
             // 创建限幅器前可能已经把高音量写回安全上限，startFallback 读到的已是压低后的值，
-            // 这里补回最初的高音量警告，避免“静默压低”丢失提示。
-            if let requestedHigh, let alertReason, pending == nil {
+            // 这里补回最初的高音量警告，避免“静默压低”丢失提示；若已挂起保护则不再误报。
+            if let requestedHigh, let alertReason, pending == nil,
+               mode == .postClamp || mode == .permissionPending {
                 let actual = actualVolume ?? min(cap, requestedHigh)
                 let event = makeEvent(
                     device: device,
@@ -763,6 +850,13 @@ final class GuardEngine: ObservableObject {
     private func handleVolumeNotification() {
         guard !isShuttingDown else { return }
         guard let device = current else { return }
+        if device.isBluetooth && monitor.isBluetoothVoiceMode(deviceID: device.audioID) {
+            if isInProtectionScope(device),
+               mode == .preOutput || mode == .postClamp || mode == .permissionPending {
+                enterVolumeUnavailable(device: device)
+            }
+            return
+        }
         guard let h = monitor.readVolume(deviceID: device.audioID, elements: device.volumeElements) else { return }
 
         // 自己的写入回音：数值与刚写入值一致，直接吞掉。
@@ -957,6 +1051,11 @@ final class GuardEngine: ObservableObject {
 
     private func interceptJump(requestedH: Float, reason: InterceptReason, restoreH: Float,
                                preOutputActive: Bool) {
+        guard let device = current else { return }
+        if device.isBluetooth && monitor.isBluetoothVoiceMode(deviceID: device.audioID) {
+            enterVolumeUnavailable(device: device)
+            return
+        }
         if let existing = pending {
             if existing.isManualUnlock {
                 pending = nil
@@ -973,11 +1072,16 @@ final class GuardEngine: ObservableObject {
             _ = writeRawHardware(restoreH)
             return
         }
-        guard let device = current else { return }
-
         let t0 = CFAbsoluteTimeGetCurrent()
         let ok = writeRawHardware(restoreH)
         let reactionMs = max(0.05, (CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        if !ok && !preOutputActive && !sessionAuthorized {
+            let live = monitor.liveVolumeElements(deviceID: device.audioID, channelCount: device.outputChannels)
+            if live.isEmpty || (device.isBluetooth && monitor.isBluetoothVoiceMode(deviceID: device.audioID)) {
+                enterVolumeUnavailable(device: device)
+                return
+            }
+        }
         let cap = self.cap
         let actualAfter: Float
 
@@ -1293,6 +1397,12 @@ final class GuardEngine: ObservableObject {
     private func activeTick() {
         guard !isShuttingDown else { return }
         guard mode == .preOutput, let limiter, let device = current, device.hasVolumeControl else { return }
+        if device.isBluetooth && monitor.isBluetoothVoiceMode(deviceID: device.audioID) {
+            limiter.stop()
+            self.limiter = nil
+            enterVolumeUnavailable(device: device)
+            return
+        }
 
         // 兜底轮询：CoreAudio 音量通知偶尔可能丢失，这里每秒核对一次硬件音量。
         // 等待用户确认期间持续把音量钉回安全值；护栏态只处理明显超出上限的情况，
@@ -1374,8 +1484,12 @@ final class GuardEngine: ObservableObject {
     private func fallbackTick() {
         guard !isShuttingDown else { return }
         guard mode == .postClamp || mode == .permissionPending else { return }
-        guard let device = current, device.hasVolumeControl,
-              let h = monitor.readVolume(deviceID: device.audioID, elements: device.volumeElements) else { return }
+        guard let device = current, device.hasVolumeControl else { return }
+        if device.isBluetooth && monitor.isBluetoothVoiceMode(deviceID: device.audioID) {
+            enterVolumeUnavailable(device: device)
+            return
+        }
+        guard let h = monitor.readVolume(deviceID: device.audioID, elements: device.volumeElements) else { return }
 
         if let existing = pending, !existing.isManualUnlock {
             let target: Float = sessionAuthorized ? lastHardwareH : min(lastHardwareH, cap)
@@ -1406,16 +1520,31 @@ final class GuardEngine: ObservableObject {
             self.formatChangeWorkItem = nil
             guard !self.isShuttingDown,
                   let device = self.current,
-                  self.isDeviceProtected(device),
-                  device.hasVolumeControl else { return }
+                  self.isInProtectionScope(device) else { return }
             // 防止采样率/格式在短时间内反复抖动导致重建死循环。
-            guard Date().timeIntervalSince(self.lastFormatRebuildAt) >= 3.0 else {
-                AppLog.info("device format changed again too soon; skip rebuild")
+            let elapsed = Date().timeIntervalSince(self.lastFormatRebuildAt)
+            if elapsed < 3.0 {
+                AppLog.info("device format changed again too soon; retry after debounce")
+                self.cancelFormatChange()
+                let retry = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.formatChangeWorkItem = nil
+                    guard !self.isShuttingDown,
+                          let device = self.current,
+                          self.isInProtectionScope(device) else { return }
+                    self.lastFormatRebuildAt = Date()
+                    AppLog.info("device format changed -> rebuild audio guard (delayed)")
+                    // 语音输入/通话切换格式时不要触发“policyChanged 高音量”误报；
+                    // 真正的骤升由音量监听与稳定态看门狗负责拦截。
+                    self.reconfigure(reason: .policyChanged, alertIfHigh: false)
+                }
+                self.formatChangeWorkItem = retry
+                self.queue.asyncAfter(deadline: .now() + max(0.35, 3.0 - elapsed + 0.1), execute: retry)
                 return
             }
             self.lastFormatRebuildAt = Date()
             AppLog.info("device format changed -> rebuild audio guard")
-            self.reconfigure(reason: .policyChanged, alertIfHigh: true)
+            self.reconfigure(reason: .policyChanged, alertIfHigh: false)
         }
         formatChangeWorkItem = work
         queue.asyncAfter(deadline: .now() + 0.45, execute: work)

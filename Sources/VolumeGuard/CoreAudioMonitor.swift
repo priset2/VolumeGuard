@@ -254,6 +254,32 @@ final class CoreAudioMonitor {
         return false
     }
 
+    // MARK: - Volume capability / voice mode
+
+    /// 按当前设备状态重新探测可写音量元素；蓝牙切到 HFP（语音输入/通话）时可能返回空数组。
+    func liveVolumeElements(deviceID: AudioDeviceID, channelCount: Int) -> [AudioObjectPropertyElement] {
+        volumeElements(for: deviceID, channelCount: channelCount)
+    }
+
+    func nominalSampleRate(deviceID: AudioDeviceID) -> Float64? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rate = Float64(0)
+        var size = UInt32(MemoryLayout<Float64>.size)
+        let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &rate)
+        return status == noErr ? rate : nil
+    }
+
+    /// 蓝牙耳机被语音输入/通话切到 HFP 时，输出采样率会降到 8/16 kHz（单声道），
+    /// 此时系统音量属性可能暂时不可读/不可写，不应把它当成“音量骤升到 100%”。
+    func isBluetoothVoiceMode(deviceID: AudioDeviceID) -> Bool {
+        guard let rate = nominalSampleRate(deviceID: deviceID) else { return false }
+        return rate > 0 && rate < 32000
+    }
+
     // MARK: - Volume read / write
 
     func readVolume(deviceID: AudioDeviceID, elements: [AudioObjectPropertyElement]) -> Float? {
