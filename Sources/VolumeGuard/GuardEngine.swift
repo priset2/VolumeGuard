@@ -27,6 +27,9 @@ final class GuardEngine: ObservableObject {
     private var sessionAuthorized = false
     private var pending: InterceptEvent?
     private var pendingRecordID: UUID?
+    /// 用户刚拒绝过一次高音量拦截后，短暂合并同一请求的重复告警，避免外部程序反复写入导致弹窗风暴。
+    private var lastDeclineAt = Date.distantPast
+    private var lastDeclineRequested: Float = -1
 
     /// 护栏内用户期望的实际输出音量（0...cap）；授权高音量后等于系统音量。
     private var desiredActual: Float = 0
@@ -266,6 +269,8 @@ final class GuardEngine: ObservableObject {
             guard self.mode.isProtecting, self.current != nil else { return }
             let target = min(max(value, 0), 1)
             let cap = self.cap
+            self.lastDeclineAt = .distantPast
+            self.lastDeclineRequested = -1
 
             if self.sessionAuthorized {
                 let ok = self.writeRawHardware(target)
@@ -962,6 +967,12 @@ final class GuardEngine: ObservableObject {
                 return
             }
         }
+        // 刚拒绝后 2 秒内，外部同一程序仍反复把音量写成相同的高值：继续压回，但不再重复弹窗。
+        if !sessionAuthorized && Date().timeIntervalSince(lastDeclineAt) < 2.0
+            && abs(requestedH - lastDeclineRequested) < 0.08 {
+            _ = writeRawHardware(restoreH)
+            return
+        }
         guard let device = current else { return }
 
         let t0 = CFAbsoluteTimeGetCurrent()
@@ -1104,6 +1115,8 @@ final class GuardEngine: ObservableObject {
         guard let event = pending else { return }
         pending = nil
         pendingRecordID = nil
+        lastDeclineAt = Date()
+        lastDeclineRequested = event.requestedVolume
         let cap = self.cap
 
         if event.isManualUnlock {

@@ -5,13 +5,15 @@ import Combine
 final class StatusBarController {
     private let engine: GuardEngine
     private let loginItem = LoginItem()
-    private let statusItem: NSStatusItem
+    private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private var cancellables = Set<AnyCancellable>()
+    private var spaceObserver: NSObjectProtocol?
+    private var spaceCheckWork: DispatchWorkItem?
 
     init(engine: GuardEngine) {
         self.engine = engine
-        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        createStatusItem()
 
         popover.behavior = .transient
         popover.animates = true
@@ -21,14 +23,6 @@ final class StatusBarController {
             .environmentObject(loginItem)
         popover.contentViewController = NSHostingController(rootView: root)
 
-        if let button = statusItem.button {
-            button.imagePosition = .imageLeading
-            button.target = self
-            button.action = #selector(statusItemClicked(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        }
-
         engine.$snapshot
             .receive(on: RunLoop.main)
             .sink { [weak self] snapshot in
@@ -36,6 +30,51 @@ final class StatusBarController {
             }
             .store(in: &cancellables)
         updateButton(engine.snapshot)
+
+        // 在某个全屏应用里启动时，macOS 可能把新建的状态栏项放到屏幕顶部之外（全屏隐藏的菜单栏里）；
+        // 切回普通桌面后它不一定会自动归位，表现为“菜单栏找不到图标”。每次切换空间后检查位置并重建。
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            // 连续切换空间时只执行最后一次检查。
+            self?.spaceCheckWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                self?.ensureStatusItemOnVisibleMenuBar()
+            }
+            self?.spaceCheckWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+        }
+    }
+
+    private func createStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        guard let button = statusItem.button else { return }
+        button.imagePosition = .imageLeading
+        button.target = self
+        button.action = #selector(statusItemClicked(_:))
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+    }
+
+    private func ensureStatusItemOnVisibleMenuBar() {
+        guard let button = statusItem.button, let window = button.window else { return }
+        let screen = window.screen ?? NSScreen.main
+        guard let screen else { return }
+        let f = window.frame
+        // 刚创建的状态栏项在布局完成前可能是零尺寸；全屏应用隐藏菜单栏时则可能落在屏幕顶边之上。
+        let laidOut = f.width > 1 && f.height > 1
+        let insideScreen = f.minX >= screen.frame.minX - 1 && f.maxX <= screen.frame.maxX + 1
+            && f.minY >= screen.frame.minY - 1 && f.maxY <= screen.frame.maxY + 1
+        if laidOut && insideScreen { return }
+
+        let old = statusItem
+        statusItem = nil
+        if let old { NSStatusBar.system.removeStatusItem(old) }
+        createStatusItem()
+        updateButton(engine.snapshot)
+        AppLog.info("status item rebuilt after space change (old=\(Int(f.origin.x)),\(Int(f.origin.y)) \(Int(f.width))x\(Int(f.height)))")
     }
 
     func showPopover() {

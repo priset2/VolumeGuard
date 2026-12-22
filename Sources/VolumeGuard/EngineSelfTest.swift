@@ -222,9 +222,18 @@ enum EngineSelfTest {
         check(engine.snapshot.pendingIntercept == nil && !engine.snapshot.sessionAuthorized, "选择“保持安全音量”后继续护栏状态")
         check(abs(readH() - 0.65) < 0.06 && abs((engine.snapshot.actualVolume ?? 0) - 0.13) < 0.06, "拒绝后音量仍为 65% 硬件 / 约 13% 实际")
 
-        // 场景二：同样的骤升，确认放行到 100%。
+        // 场景一点五：拒绝后 2 秒内外部程序又写回同一个 100%，应继续压回但不再重复弹窗。
+        lastAlert = nil
+        writeH(1.0)
+        pump(0.45)
+        check(engine.snapshot.pendingIntercept == nil, "拒绝后 2 秒内同一高音量请求不重复弹窗")
+        check(abs(readH() - 0.65) < 0.06, "重复高音量请求仍被压回 65% 护栏值")
+
+        // 场景二：用户重新操作后再遇到骤升（例如再次按音量键），确认放行到 100%。
         autoConfirm = true
         lastAlert = nil
+        engine.setActualVolume(0.13)
+        pump(0.2)
         writeH(1.0)
         let confirmed = waitUntil(2.5) { engine.snapshot.sessionAuthorized }
         check(confirmed, "确认后放行高音量")
