@@ -58,6 +58,8 @@
 
 ## 安装与首次启动
 
+可在 [Releases](https://github.com/priset2/VolumeGuard/releases) 下载预构建的 `VolumeGuard-1.2.0.zip`，或按文末“从源码构建”自行打包。
+
 1. 解压 `VolumeGuard-1.2.0.zip`，把 `VolumeGuard.app` 拖进“应用程序”文件夹（建议覆盖旧版）。
 2. 首次打开时，macOS 会弹出权限提示（类似“VolumeGuard 想要访问此电脑的音频”），请点**允许**。这是 CoreAudio Tap 采集待播放音频所必需的；若不慎点了拒绝，可在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”中打开 VolumeGuard 的开关，然后重启应用。
 3. 菜单栏会出现扬声器图标和当前实际音量百分比。首次启动会自动弹出面板。
